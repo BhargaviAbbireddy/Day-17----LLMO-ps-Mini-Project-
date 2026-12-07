@@ -1,12 +1,16 @@
 
-from memory.memory_manager import MemoryManager
 import asyncio
 import os
 import sys
 import re
+import time
+import math
+import statistics
 
 from pathlib import Path
 from typing import TypedDict
+
+from dotenv import load_dotenv
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -14,36 +18,57 @@ from mcp.client.stdio import stdio_client
 from langgraph.graph import StateGraph, END
 from langfuse import get_client
 
-
-# Langfuse initialization
-langfuse = get_client()
+from memory.memory_manager import MemoryManager
 
 
-# Project configuration
+# ==========================================
+# PROJECT CONFIGURATION
+# ==========================================
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SERVER_FILE = PROJECT_ROOT / "server" / "mcp_server.py"
 
-sys.path.insert(0, str(PROJECT_ROOT))
-
-
-# Load environment variables
-env_file = PROJECT_ROOT / ".env"
-
-if env_file.exists():
-    for line in env_file.read_text().splitlines():
-        line = line.strip()
-
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            os.environ[key.strip()] = value.strip()
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 
-# Authentication tokens
+# ==========================================
+# LOAD ENVIRONMENT VARIABLES
+# ==========================================
+
+ENV_FILE = PROJECT_ROOT / ".env"
+
+if not ENV_FILE.exists():
+    raise FileNotFoundError(
+        f".env file not found: {ENV_FILE}"
+    )
+
+load_dotenv(ENV_FILE, override=True)
+
+
+# ==========================================
+# AUTHENTICATION TOKENS
+# ==========================================
+
 READ_TOKEN = os.getenv("MCP_READ_TOKEN")
 WRITE_TOKEN = os.getenv("MCP_WRITE_TOKEN")
 
+if not READ_TOKEN or not WRITE_TOKEN:
+    raise ValueError(
+        "MCP_READ_TOKEN or MCP_WRITE_TOKEN is missing in .env"
+    )
 
-# Helpdesk state
+
+# ==========================================
+# LANGFUSE INITIALIZATION
+# ==========================================
+
+langfuse = get_client()
+
+
+# ==========================================
+# HELPDESK STATE
+# ==========================================
+
 class HelpdeskState(TypedDict):
     request: str
     approved: bool
@@ -51,51 +76,119 @@ class HelpdeskState(TypedDict):
     result: str
 
 
-# Extract MCP tool response
+# ==========================================
+# EXTRACT MCP TOOL RESPONSE
+# ==========================================
+
 def get_tool_text(tool_result):
 
-    if tool_result.structuredContent:
-        return str(tool_result.structuredContent)
+    structured_content = getattr(
+        tool_result,
+        "structuredContent",
+        None
+    )
 
-    if tool_result.content:
+    if structured_content:
+        return str(structured_content)
+
+    content = getattr(
+        tool_result,
+        "content",
+        None
+    )
+
+    if content:
+
         return "\n".join(
-            item.text for item in tool_result.content
+            item.text
+            for item in content
             if hasattr(item, "text")
         )
 
     return "No result returned."
 
 
-# Build Helpdesk Agent
+# ==========================================
+# CHECK TOOL RESPONSE
+# ==========================================
+
+def is_tool_error(result_text):
+
+    error_indicators = [
+        "unauthorized:",
+        "knowledge base search failed:",
+        "invalid query.",
+        "invalid ticket id.",
+        "ticket not found."
+    ]
+
+    return any(
+        indicator in result_text.lower()
+        for indicator in error_indicators
+    )
+
+
+# ==========================================
+# BUILD HELPDESK AGENT
+# ==========================================
+
 def build_agent(session):
+
+    # Knowledge Base Cache
+    kb_cache = {}
+
+    # Cache Statistics
+    cache_stats = {
+        "hits": 0,
+        "misses": 0,
+        "mcp_calls_saved": 0
+    }
+
+    # --------------------------------------
+    # AGENT NODE
+    # --------------------------------------
 
     async def agent_node(state: HelpdeskState):
 
         with langfuse.start_as_current_observation(
             as_type="span",
             name="helpdesk-agent-decision",
-            input={"request": state["request"]}
+            input={
+                "request": state["request"]
+            }
         ) as span:
 
             request = state["request"].strip()
             text = request.lower()
 
             if "create ticket" in text:
+
                 action = "create_ticket"
 
             elif "ticket" in text and re.search(r"\d+", text):
+
                 action = "get_ticket"
 
             else:
+
                 action = "search_kb"
 
-            print("Agent selected action:", action)
+            print(
+                "Agent selected action:",
+                action
+            )
 
-            output = {"action": action}
+            output = {
+                "action": action
+            }
 
             span.update(output=output)
 
             return output
+
+    # --------------------------------------
+    # TOOL NODE
+    # --------------------------------------
 
     async def tool_node(state: HelpdeskState):
 
@@ -111,7 +204,41 @@ def build_agent(session):
             action = state["action"]
             request = state["request"]
 
+            # ==================================
+            # KNOWLEDGE BASE SEARCH WITH CACHE
+            # ==================================
+
             if action == "search_kb":
+
+                cache_key = " ".join(
+                    request.lower().split()
+                )
+
+                # CACHE HIT
+                if cache_key in kb_cache:
+
+                    cache_stats["hits"] += 1
+                    cache_stats["mcp_calls_saved"] += 1
+
+                    print("KB Cache: HIT")
+
+                    output = {
+                        "result": kb_cache[cache_key]
+                    }
+
+                    span.update(
+                        output={
+                            "cache_status": "HIT",
+                            "result": output["result"]
+                        }
+                    )
+
+                    return output
+
+                # CACHE MISS
+                cache_stats["misses"] += 1
+
+                print("KB Cache: MISS")
 
                 result = await session.call_tool(
                     "search_kb",
@@ -121,16 +248,61 @@ def build_agent(session):
                     }
                 )
 
+                result_text = get_tool_text(result)
+
+                # DO NOT CACHE ERRORS
+                if is_tool_error(result_text):
+
+                    output = {
+                        "result": result_text
+                    }
+
+                    span.update(
+                        output={
+                            "cache_status": "NOT_STORED",
+                            "result": result_text
+                        }
+                    )
+
+                    return output
+
+                # STORE SUCCESSFUL RESULT
+                kb_cache[cache_key] = result_text
+
+                print("KB Cache: STORED")
+
+                output = {
+                    "result": result_text
+                }
+
+                span.update(
+                    output={
+                        "cache_status": "MISS",
+                        "result": result_text
+                    }
+                )
+
+                return output
+
+            # ==================================
+            # TICKET RETRIEVAL
+            # ==================================
+
             elif action == "get_ticket":
 
-                match = re.search(r"\d+", request)
+                match = re.search(
+                    r"\d+",
+                    request
+                )
 
                 if not match:
+
                     output = {
                         "result": "Ticket ID is missing."
                     }
 
                     span.update(output=output)
+
                     return output
 
                 result = await session.call_tool(
@@ -141,15 +313,23 @@ def build_agent(session):
                     }
                 )
 
+            # ==================================
+            # TICKET CREATION
+            # ==================================
+
             elif action == "create_ticket":
 
                 if not state["approved"]:
 
                     output = {
-                        "result": "Approval required. Action was not performed."
+                        "result": (
+                            "Approval required. "
+                            "Action was not performed."
+                        )
                     }
 
                     span.update(output=output)
+
                     return output
 
                 issue = re.sub(
@@ -175,7 +355,12 @@ def build_agent(session):
                 }
 
                 span.update(output=output)
+
                 return output
+
+            # ==================================
+            # COMMON MCP RESPONSE
+            # ==================================
 
             output = {
                 "result": get_tool_text(result)
@@ -185,31 +370,68 @@ def build_agent(session):
 
             return output
 
-    # LangGraph configuration
+    # ======================================
+    # LANGGRAPH CONFIGURATION
+    # ======================================
+
     graph = StateGraph(HelpdeskState)
 
-    graph.add_node("agent", agent_node)
-    graph.add_node("tool", tool_node)
+    graph.add_node(
+        "agent",
+        agent_node
+    )
+
+    graph.add_node(
+        "tool",
+        tool_node
+    )
 
     graph.set_entry_point("agent")
 
-    graph.add_edge("agent", "tool")
-    graph.add_edge("tool", END)
+    graph.add_edge(
+        "agent",
+        "tool"
+    )
 
-    return graph.compile()
+    graph.add_edge(
+        "tool",
+        END
+    )
+
+    return graph.compile(), cache_stats
 
 
-# Main execution
+# ==========================================
+# MAIN EXECUTION
+# ==========================================
+
 async def main():
 
-    if not READ_TOKEN or not WRITE_TOKEN:
-        print("Error: MCP read/write tokens are missing.")
-        return
+    print("Loading Helpdesk Agent...")
+
+    print(
+        "Read token loaded:",
+        bool(READ_TOKEN)
+    )
+
+    print(
+        "Write token loaded:",
+        bool(WRITE_TOKEN)
+    )
+
+    # Pass the same loaded token values to MCP Server
+    server_env = os.environ.copy()
+
+    server_env["MCP_READ_TOKEN"] = READ_TOKEN
+    server_env["MCP_WRITE_TOKEN"] = WRITE_TOKEN
 
     server_params = StdioServerParameters(
         command=sys.executable,
-        args=[str(SERVER_FILE)],
-        env=os.environ.copy(),
+        args=[
+            "-m",
+            "server.mcp_server"
+        ],
+        env=server_env
     )
 
     async with stdio_client(server_params) as (read, write):
@@ -218,32 +440,58 @@ async def main():
 
             await session.initialize()
 
-            print("Connected to MCP Server.")
+            print("\nConnected to MCP Server.")
 
-            agent = build_agent(session)
+            agent, cache_stats = build_agent(session)
+
             memory_manager = MemoryManager()
 
+            # Store request latencies
+            request_latencies = []
+
+            # Track whether each request completed successfully
+            successful_requests = 0
+            failed_requests = 0
+
             test_requests = [
+
                 ("Check ticket 101", False),
 
-                ("How many casual leaves are allowed per year?", False),
+                (
+                    "How many casual leaves are allowed per year?",
+                    False
+                ),
 
-                ("Create ticket for laptop network problem", False),
+                (
+                    "Create ticket for laptop network problem",
+                    False
+                ),
 
-                ("Create ticket for laptop network problem", True),
+                (
+                    "Create ticket for laptop network problem",
+                    True
+                ),
 
-                # Agent routing validation
                 ("What is the leave policy?", False),
+
+                ("What is the leave policy?", False),
+
             ]
+
+            # ==================================
+            # PROCESS REQUESTS
+            # ==================================
 
             for request, approved in test_requests:
 
                 print("\n------------------------------")
+
                 print("Request:", request)
                 print("Approved:", approved)
 
                 memory_manager.add_conversation(
-                    "user", request
+                    "user",
+                    request
                 )
 
                 with langfuse.start_as_current_observation(
@@ -255,61 +503,247 @@ async def main():
                     }
                 ) as root_span:
 
+                    # START LATENCY TIMER
+                    start_time = time.perf_counter()
+
                     result = await agent.ainvoke({
+
                         "request": request,
                         "approved": approved,
                         "action": "",
-                        "result": "",
+                        "result": ""
+
                     })
+
+                    # END LATENCY TIMER
+                    end_time = time.perf_counter()
+
+                    latency_ms = (
+                        end_time - start_time
+                    ) * 1000
+
+                    request_latencies.append(
+                        latency_ms
+                    )
+
+                    action = result["action"]
+                    observation = result["result"]
+
+                    # Determine request success
+                    request_failed = is_tool_error(
+                        observation
+                    )
+
+                    # Approval rejection is expected behavior
+                    if (
+                        action == "create_ticket"
+                        and not approved
+                        and "Approval required" in observation
+                    ):
+                        request_failed = False
+
+                    if request_failed:
+                        failed_requests += 1
+                    else:
+                        successful_requests += 1
 
                     root_span.update(
                         output={
-                            "action": result["action"],
-                            "result": result["result"]
+                            "action": action,
+                            "result": observation,
+                            "success": not request_failed,
+                            "latency_ms": latency_ms
                         }
                     )
 
-                print("Action:", result["action"])
-                print("Observation:", result["result"])
+                print("Action:", action)
 
-                # Agent Routing Validation
+                print("Observation:", observation)
+
+                print(
+                    f"Request Latency: {latency_ms:.2f} ms"
+                )
+
+                # ==================================
+                # ROUTING VALIDATION
+                # ==================================
+
                 if request == "What is the leave policy?":
 
-                    assert result["action"] == "search_kb", (
+                    assert action == "search_kb", (
                         "Routing failed! Expected search_kb, "
-                        f"but got {result['action']}"
+                        f"but got {action}"
                     )
 
                     print("Routing Validation: PASSED")
 
+                # ==================================
+                # MEMORY UPDATE
+                # ==================================
+
                 memory_manager.add_conversation(
                     "assistant",
-                    result["result"]
+                    observation
                 )
 
+                # SAVE SUCCESSFUL TICKET INFORMATION
                 if (
-                    result["action"] == "get_ticket"
-                    and "error" not in result["result"].lower()
+                    action == "get_ticket"
+                    and not request_failed
                 ):
 
-                    match = re.search(r"\d+", request)
+                    match = re.search(
+                        r"\d+",
+                        request
+                    )
 
                     if match:
+
                         memory_manager.save_important_fact(
                             f"agent_ticket_{match.group()}",
-                            f"Ticket {match.group()} details: {result['result']}"
+                            (
+                                f"Ticket {match.group()} details: "
+                                f"{observation}"
+                            )
                         )
 
-            print("\n--- Agent Short-Term Memory ---")
+            # ==================================
+            # LATENCY PERFORMANCE REPORT
+            # ==================================
+
+            sorted_latencies = sorted(
+                request_latencies
+            )
+
+            total_requests = len(
+                sorted_latencies
+            )
+
+            if total_requests > 0:
+
+                average_latency = statistics.mean(
+                    sorted_latencies
+                )
+
+                p95_index = math.ceil(
+                    0.95 * total_requests
+                ) - 1
+
+                p95_latency = sorted_latencies[
+                    p95_index
+                ]
+
+                print(
+                    "\n========== HELPDESK LATENCY REPORT =========="
+                )
+
+                print(
+                    "Total Requests:",
+                    total_requests
+                )
+
+                print(
+                    "Successful Requests:",
+                    successful_requests
+                )
+
+                print(
+                    "Failed Requests:",
+                    failed_requests
+                )
+
+                print(
+                    f"Average Latency: {average_latency:.2f} ms"
+                )
+
+                print(
+                    f"P95 Latency: {p95_latency:.2f} ms"
+                )
+
+                print(
+                    f"Minimum Latency: {min(sorted_latencies):.2f} ms"
+                )
+
+                print(
+                    f"Maximum Latency: {max(sorted_latencies):.2f} ms"
+                )
+
+                print(
+                    "=============================================="
+                )
+
+            # ==================================
+            # CACHE PERFORMANCE REPORT
+            # ==================================
+
+            print(
+                "\n========== CACHE PERFORMANCE =========="
+            )
+
+            print(
+                "Cache Hits:",
+                cache_stats["hits"]
+            )
+
+            print(
+                "Cache Misses:",
+                cache_stats["misses"]
+            )
+
+            print(
+                "MCP Calls Saved:",
+                cache_stats["mcp_calls_saved"]
+            )
+
+            total_queries = (
+                cache_stats["hits"]
+                + cache_stats["misses"]
+            )
+
+            if total_queries > 0:
+
+                hit_rate = (
+                    cache_stats["hits"]
+                    / total_queries
+                ) * 100
+
+                print(
+                    f"Cache Hit Rate: {hit_rate:.2f}%"
+                )
+
+            print(
+                "======================================="
+            )
+
+            # ==================================
+            # MEMORY REPORT
+            # ==================================
+
+            print(
+                "\n--- Agent Short-Term Memory ---"
+            )
+
             memory_manager.show_context()
 
-            print("\n--- Agent Long-Term Memory Recall ---")
+            print(
+                "\n--- Agent Long-Term Memory Recall ---"
+            )
+
             memory_manager.recall_memory(
                 "internet connection ticket"
             )
 
+            # ==================================
+            # FLUSH LANGFUSE TRACES
+            # ==================================
+
             langfuse.flush()
 
 
+# ==========================================
+# APPLICATION ENTRY POINT
+# ==========================================
+
 if __name__ == "__main__":
+
     asyncio.run(main())

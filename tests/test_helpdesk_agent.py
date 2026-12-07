@@ -1,9 +1,10 @@
 
-import unittest
 import os
 import sys
+import unittest
 
 from pathlib import Path
+from dotenv import load_dotenv
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -13,202 +14,135 @@ from client.mcp_helpdesk_agent import build_agent
 
 class TestHelpdeskAgent(unittest.IsolatedAsyncioTestCase):
 
-    async def test_ticket_retrieval(self):
+    async def asyncSetUp(self):
 
-        project_root = Path(__file__).resolve().parent.parent
-        server_file = project_root / "server" / "mcp_server.py"
+        self.project_root = Path(__file__).resolve().parent.parent
 
-        server_params = StdioServerParameters(
-            command=sys.executable,
-            args=[str(server_file)],
-            env=os.environ.copy()
+        env_file = self.project_root / ".env"
+        load_dotenv(env_file, override=True)
+
+        self.server_env = os.environ.copy()
+
+        self.server_env["MCP_READ_TOKEN"] = os.getenv(
+            "MCP_READ_TOKEN", ""
         )
 
-        async with stdio_client(server_params) as (read, write):
+        self.server_env["MCP_WRITE_TOKEN"] = os.getenv(
+            "MCP_WRITE_TOKEN", ""
+        )
+
+        self.server_params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "server.mcp_server"],
+            env=self.server_env
+        )
+
+    async def run_agent(self, request, approved=False):
+
+        async with stdio_client(self.server_params) as (read, write):
+
             async with ClientSession(read, write) as session:
 
                 await session.initialize()
-                agent = build_agent(session)
+
+                # build_agent returns exactly TWO values
+                agent, cache_stats = build_agent(session)
 
                 result = await agent.ainvoke({
-                    "request": "Check ticket 101",
-                    "approved": False,
+                    "request": request,
+                    "approved": approved,
                     "action": "",
                     "result": ""
                 })
 
-                self.assertEqual(result["action"], "get_ticket")
-                self.assertIn('"ticket_id": "101"', result["result"])
-                self.assertIn('"status": "Open"', result["result"])
+                return result
+
+    async def test_ticket_retrieval(self):
+
+        result = await self.run_agent("Check ticket 101")
+
+        self.assertEqual(result["action"], "get_ticket")
+        self.assertIn('"ticket_id": "101"', result["result"])
+        self.assertIn('"status": "Open"', result["result"])
 
     async def test_invalid_ticket_retrieval(self):
 
-        project_root = Path(__file__).resolve().parent.parent
-        server_file = project_root / "server" / "mcp_server.py"
+        result = await self.run_agent("Check ticket 999")
 
-        server_params = StdioServerParameters(
-            command=sys.executable,
-            args=[str(server_file)],
-            env=os.environ.copy()
+        self.assertEqual(result["action"], "get_ticket")
+
+        self.assertTrue(
+            "not found" in result["result"].lower()
+            or "error" in result["result"].lower()
         )
-
-        async with stdio_client(server_params) as (read, write):
-            async with ClientSession(read, write) as session:
-
-                await session.initialize()
-                agent = build_agent(session)
-
-                result = await agent.ainvoke({
-                    "request": "Check ticket 999",
-                    "approved": False,
-                    "action": "",
-                    "result": ""
-                })
-
-                self.assertEqual(result["action"], "get_ticket")
-
-                self.assertTrue(
-                    "not found" in result["result"].lower()
-                    or "error" in result["result"].lower()
-                )
 
     async def test_knowledge_base_search(self):
 
-        project_root = Path(__file__).resolve().parent.parent
-        server_file = project_root / "server" / "mcp_server.py"
-
-        server_params = StdioServerParameters(
-            command=sys.executable,
-            args=[str(server_file)],
-            env=os.environ.copy()
+        result = await self.run_agent(
+            "How many casual leaves are allowed per year?"
         )
 
-        async with stdio_client(server_params) as (read, write):
-            async with ClientSession(read, write) as session:
+        self.assertEqual(result["action"], "search_kb")
 
-                await session.initialize()
-                agent = build_agent(session)
-
-                result = await agent.ainvoke({
-                    "request": "How many casual leaves are allowed per year?",
-                    "approved": False,
-                    "action": "",
-                    "result": ""
-                })
-
-                self.assertEqual(result["action"], "search_kb")
-                self.assertIn(
-                    "12 casual leaves per year",
-                    result["result"]
-                )
+        self.assertIn(
+            "12 casual leaves per year",
+            result["result"]
+        )
 
     async def test_ticket_creation_without_approval(self):
 
-        project_root = Path(__file__).resolve().parent.parent
-        server_file = project_root / "server" / "mcp_server.py"
-
-        server_params = StdioServerParameters(
-            command=sys.executable,
-            args=[str(server_file)],
-            env=os.environ.copy()
+        result = await self.run_agent(
+            "Create ticket for laptop network problem",
+            approved=False
         )
 
-        async with stdio_client(server_params) as (read, write):
-            async with ClientSession(read, write) as session:
+        self.assertEqual(result["action"], "create_ticket")
 
-                await session.initialize()
-                agent = build_agent(session)
-
-                result = await agent.ainvoke({
-                    "request": "Create ticket for laptop network problem",
-                    "approved": False,
-                    "action": "",
-                    "result": ""
-                })
-
-                self.assertEqual(result["action"], "create_ticket")
-                self.assertIn(
-                    "Approval required",
-                    result["result"]
-                )
+        self.assertIn(
+            "Approval required",
+            result["result"]
+        )
 
     async def test_ticket_creation_with_approval(self):
 
-        project_root = Path(__file__).resolve().parent.parent
-        server_file = project_root / "server" / "mcp_server.py"
-
-        server_params = StdioServerParameters(
-            command=sys.executable,
-            args=[str(server_file)],
-            env=os.environ.copy()
+        result = await self.run_agent(
+            "Create ticket for laptop network problem",
+            approved=True
         )
 
-        async with stdio_client(server_params) as (read, write):
-            async with ClientSession(read, write) as session:
+        self.assertEqual(result["action"], "create_ticket")
 
-                await session.initialize()
-                agent = build_agent(session)
+        self.assertIn(
+            '"ticket_id": "102"',
+            result["result"]
+        )
 
-                result = await agent.ainvoke({
-                    "request": "Create ticket for laptop network problem",
-                    "approved": True,
-                    "action": "",
-                    "result": ""
-                })
+        self.assertIn(
+            '"issue": "laptop network problem"',
+            result["result"]
+        )
 
-                self.assertEqual(result["action"], "create_ticket")
-
-                self.assertIn(
-                    '"ticket_id": "102"',
-                    result["result"]
-                )
-
-                self.assertIn(
-                    '"issue": "laptop network problem"',
-                    result["result"]
-                )
-
-                self.assertIn(
-                    '"status": "open"',
-                    result["result"].lower()
-                )
-
-    # NEW TEST: Routing Evaluation
+        self.assertIn(
+            '"status": "open"',
+            result["result"].lower()
+        )
 
     async def test_routing_to_knowledge_base(self):
 
-        project_root = Path(__file__).resolve().parent.parent
-        server_file = project_root / "server" / "mcp_server.py"
-
-        server_params = StdioServerParameters(
-            command=sys.executable,
-            args=[str(server_file)],
-            env=os.environ.copy()
+        result = await self.run_agent(
+            "What is the leave policy?"
         )
 
-        async with stdio_client(server_params) as (read, write):
-            async with ClientSession(read, write) as session:
+        self.assertEqual(
+            result["action"],
+            "search_kb",
+            "Routing failed! Expected search_kb"
+        )
 
-                await session.initialize()
-                agent = build_agent(session)
-
-                result = await agent.ainvoke({
-                    "request": "What is the leave policy?",
-                    "approved": False,
-                    "action": "",
-                    "result": ""
-                })
-
-                self.assertEqual(
-                    result["action"],
-                    "search_kb",
-                    "Routing failed! Expected search_kb"
-                )
-
-                self.assertTrue(
-                    len(result["result"]) > 0,
-                    "Knowledge base returned an empty result"
-                )
+        self.assertTrue(
+            len(result["result"]) > 0,
+            "Knowledge base returned an empty result"
+        )
 
 
 if __name__ == "__main__":

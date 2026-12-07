@@ -2,9 +2,12 @@
 import re
 from typing import TypedDict
 from langgraph.graph import StateGraph, END
-
+from langfuse import get_client
+langfuse = get_client()
 
 # Shared state between agents
+
+
 class AgentState(TypedDict):
     question: str
     worker: str
@@ -13,64 +16,101 @@ class AgentState(TypedDict):
 
 # Researcher worker
 def researcher(state: AgentState):
-    print("Researcher Agent is working...")
 
-    question = state["question"]
+    with langfuse.start_as_current_observation(
+        as_type="span",
+        name="researcher-agent",
+        input={"question": state["question"]}
+    ) as span:
 
-    return {
-        "worker": "Researcher",
-        "result": f"Research completed for: {question}"
-    }
+        print("Researcher Agent is working...")
+
+        question = state["question"]
+
+        result = {
+            "worker": "Researcher",
+            "result": f"Research completed for: {question}"
+        }
+
+        span.update(output=result)
+
+        return result
 
 
 # Math worker
 
-
 def math_worker(state: AgentState):
-    print("Math Agent is working...")
 
-    question = state["question"]
+    with langfuse.start_as_current_observation(
+        as_type="span",
+        name="math-agent",
+        input={"question": state["question"]}
+    ) as span:
 
-    numbers = re.findall(r"\d+(?:\.\d+)?", question)
+        print("Math Agent is working...")
 
-    if len(numbers) >= 2:
-        a = float(numbers[0])
-        b = float(numbers[1])
-        text = question.lower()
+        question = state["question"]
 
-        if "multiply" in text or "multiplied" in text or "times" in text:
-            answer = a * b
-        elif "add" in text or "sum" in text:
-            answer = a + b
-        elif "subtract" in text:
-            answer = a - b
-        elif "divide" in text:
-            answer = a / b if b != 0 else "Cannot divide by zero"
+        numbers = re.findall(r"\d+(?:\.\d+)?", question)
+
+        if len(numbers) >= 2:
+            a = float(numbers[0])
+            b = float(numbers[1])
+            text = question.lower()
+
+            if "multiply" in text or "multiplied" in text or "times" in text:
+                answer = a * b
+            elif "add" in text or "sum" in text:
+                answer = a + b
+            elif "subtract" in text:
+                answer = a - b
+            elif "divide" in text:
+                answer = a / b if b != 0 else "Cannot divide by zero"
+            else:
+                answer = "Unsupported calculation"
+
+            result = {
+                "worker": "Math",
+                "result": f"Calculation result: {answer}"
+            }
+
         else:
-            answer = "Unsupported calculation"
+            result = {
+                "worker": "Math",
+                "result": "Please provide two numbers for calculation."
+            }
 
-        return {
-            "worker": "Math",
-            "result": f"Calculation result: {answer}"
-        }
+        span.update(output=result)
 
-    return {
-        "worker": "Math",
-        "result": "Please provide two numbers for calculation."
-    }
+        return result
 
 
 # Supervisor routing
 def supervisor(state: AgentState):
-    question = state["question"].lower()
 
-    if any(word in question for word in ["calculate", "add", "multiply", "divide", "subtract", "sum"]):
-        return {"worker": "Math"}
+    with langfuse.start_as_current_observation(
+        as_type="span",
+        name="supervisor-routing",
+        input={"question": state["question"]}
+    ) as span:
 
-    return {"worker": "Researcher"}
+        question = state["question"].lower()
 
+        if any(word in question for word in [
+            "calculate", "add", "multiply",
+            "divide", "subtract", "sum"
+        ]):
+            result = {"worker": "Math"}
+        else:
+            result = {"worker": "Researcher"}
+
+        span.update(output=result)
+
+        return result
 
 # Routing function
+
+
 def route_worker(state: AgentState):
     return state["worker"]
 

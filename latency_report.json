@@ -1,0 +1,15 @@
+{
+    "date": "2026-12-07T18:58:51.884638",
+    "agents": {
+        "Researcher": {
+            "average_latency_ms": 1.987,
+            "p95_latency_ms": 4.16,
+            "total_runs": 20
+        },
+        "Math": {
+            "average_latency_ms": 2.606,
+            "p95_latency_ms": 6.575,
+            "total_runs": 20
+        }
+    }
+}

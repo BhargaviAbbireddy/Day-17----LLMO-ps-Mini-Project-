@@ -23,6 +23,18 @@ class TestMultiAgentSupervisor(unittest.TestCase):
         result = self.run_agent("Calculate 25 multiplied by 4")
         self.assertIn("100.0", result["result"])
 
+    def test_math_calculation_result_type(self):
+        result = self.run_agent("Calculate 10 multiplied by 5")
+        self.assertIn("50", result["result"])
+
+    def test_research_response_not_empty(self):
+        result = self.run_agent("Research the benefits of AI")
+        self.assertTrue(result["result"].strip())
+
+    def test_math_worker_not_researcher(self):
+        result = self.run_agent("Calculate 15 multiplied by 3")
+        self.assertNotEqual(result["worker"], "Researcher")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,25 +37,47 @@ if str(PROJECT_ROOT) not in sys.path:
 
 ENV_FILE = PROJECT_ROOT / ".env"
 
-if not ENV_FILE.exists():
-    raise FileNotFoundError(
-        f".env file not found: {ENV_FILE}"
-    )
+if ENV_FILE.exists():
 
-load_dotenv(ENV_FILE, override=True)
+    load_dotenv(ENV_FILE, override=False)
+
+    print(".env file loaded successfully.")
+
+else:
+
+    print(
+        "No .env file found. "
+        "Using system environment variables."
+    )
 
 
 # ==========================================
-# AUTHENTICATION TOKENS
+# AUTHENTICATION TOKEN HELPERS
 # ==========================================
 
-READ_TOKEN = os.getenv("MCP_READ_TOKEN")
-WRITE_TOKEN = os.getenv("MCP_WRITE_TOKEN")
+def get_read_token():
 
-if not READ_TOKEN or not WRITE_TOKEN:
-    raise ValueError(
-        "MCP_READ_TOKEN or MCP_WRITE_TOKEN is missing in .env"
-    )
+    return os.getenv("MCP_READ_TOKEN")
+
+
+def get_write_token():
+
+    return os.getenv("MCP_WRITE_TOKEN")
+
+
+def validate_tokens():
+
+    read_token = get_read_token()
+    write_token = get_write_token()
+
+    if not read_token or not write_token:
+
+        raise ValueError(
+            "MCP_READ_TOKEN or MCP_WRITE_TOKEN is missing. "
+            "Configure them in .env or environment variables."
+        )
+
+    return read_token, write_token
 
 
 # ==========================================
@@ -89,6 +111,7 @@ def get_tool_text(tool_result):
     )
 
     if structured_content:
+
         return str(structured_content)
 
     content = getattr(
@@ -204,11 +227,25 @@ def build_agent(session):
             action = state["action"]
             request = state["request"]
 
+            # Get current tokens dynamically
+            read_token = get_read_token()
+            write_token = get_write_token()
+
             # ==================================
             # KNOWLEDGE BASE SEARCH WITH CACHE
             # ==================================
 
             if action == "search_kb":
+
+                if not read_token:
+
+                    output = {
+                        "result": "Unauthorized: Read token missing."
+                    }
+
+                    span.update(output=output)
+
+                    return output
 
                 cache_key = " ".join(
                     request.lower().split()
@@ -244,7 +281,7 @@ def build_agent(session):
                     "search_kb",
                     arguments={
                         "query": request,
-                        "auth_token": READ_TOKEN
+                        "auth_token": read_token
                     }
                 )
 
@@ -290,6 +327,16 @@ def build_agent(session):
 
             elif action == "get_ticket":
 
+                if not read_token:
+
+                    output = {
+                        "result": "Unauthorized: Read token missing."
+                    }
+
+                    span.update(output=output)
+
+                    return output
+
                 match = re.search(
                     r"\d+",
                     request
@@ -309,7 +356,7 @@ def build_agent(session):
                     "get_ticket",
                     arguments={
                         "ticket_id": match.group(),
-                        "auth_token": READ_TOKEN
+                        "auth_token": read_token
                     }
                 )
 
@@ -332,6 +379,16 @@ def build_agent(session):
 
                     return output
 
+                if not write_token:
+
+                    output = {
+                        "result": "Unauthorized: Write token missing."
+                    }
+
+                    span.update(output=output)
+
+                    return output
+
                 issue = re.sub(
                     r"^\s*create\s+ticket\s+(?:for\s+)?",
                     "",
@@ -344,7 +401,7 @@ def build_agent(session):
                     arguments={
                         "issue": issue,
                         "approved": True,
-                        "auth_token": WRITE_TOKEN
+                        "auth_token": write_token
                     }
                 )
 
@@ -409,21 +466,24 @@ async def main():
 
     print("Loading Helpdesk Agent...")
 
+    # Validate tokens only when running application
+    read_token, write_token = validate_tokens()
+
     print(
         "Read token loaded:",
-        bool(READ_TOKEN)
+        bool(read_token)
     )
 
     print(
         "Write token loaded:",
-        bool(WRITE_TOKEN)
+        bool(write_token)
     )
 
-    # Pass the same loaded token values to MCP Server
+    # Pass tokens to MCP Server
     server_env = os.environ.copy()
 
-    server_env["MCP_READ_TOKEN"] = READ_TOKEN
-    server_env["MCP_WRITE_TOKEN"] = WRITE_TOKEN
+    server_env["MCP_READ_TOKEN"] = read_token
+    server_env["MCP_WRITE_TOKEN"] = write_token
 
     server_params = StdioServerParameters(
         command=sys.executable,
@@ -449,7 +509,7 @@ async def main():
             # Store request latencies
             request_latencies = []
 
-            # Track whether each request completed successfully
+            # Track request results
             successful_requests = 0
             failed_requests = 0
 
@@ -540,11 +600,15 @@ async def main():
                         and not approved
                         and "Approval required" in observation
                     ):
+
                         request_failed = False
 
                     if request_failed:
+
                         failed_requests += 1
+
                     else:
+
                         successful_requests += 1
 
                     root_span.update(
